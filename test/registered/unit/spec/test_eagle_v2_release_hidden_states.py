@@ -14,11 +14,13 @@ token-level target hidden states on the request-level ``next_draft_input``
 
 import contextlib
 import unittest
+from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
+from sglang.srt.disaggregation.utils import MetadataBuffers
 from sglang.srt.speculative.eagle_info import EagleDraftInput
 from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
 from sglang.srt.speculative.multi_layer_eagle_worker_v2 import (
@@ -131,7 +133,18 @@ class TestReleaseTargetHiddenStates(CustomTestCase):
             patch(f"{ml}.rotate_input_ids"),
             patch(f"{ml}.maybe_detect_oob"),
         ):
-            forward_batch_cls.init_new.return_value = SimpleNamespace(
+
+            @dataclass
+            class _FakeForwardBatch:
+                input_ids: torch.Tensor
+                extend_start_loc: torch.Tensor
+                extend_seq_lens: torch.Tensor
+                extend_seq_lens_cpu: list[int]
+                sampling_info: SimpleNamespace
+                req_to_token_pool: object = None
+                token_to_kv_pool: object = None
+
+            forward_batch_cls.init_new.return_value = _FakeForwardBatch(
                 input_ids=torch.zeros(1, device=DEVICE),
                 extend_start_loc=torch.zeros(1, dtype=torch.long),
                 extend_seq_lens=torch.ones(1, dtype=torch.long),
@@ -146,6 +159,67 @@ class TestReleaseTargetHiddenStates(CustomTestCase):
             )
         self.assertIsNone(next_draft_input.hidden_states)
         self.assertEqual(next_draft_input.num_tokens_per_req, 1)
+
+    def test_metadata_buffers_set_buf_writes_topk_without_hidden_states(self):
+        # MultiLayerEagleDraftWorker._draft_extend_for_prefill clears
+        # hidden_states; MetadataBuffers.set_buf must still publish topk / DSA
+        # metadata and zero out any stale hidden_states from prior slot use.
+        bufs = object.__new__(MetadataBuffers)
+        bufs.output_customized_info = None
+        bufs.output_ids = torch.zeros((2, 16), dtype=torch.int32)
+        bufs.cached_tokens = torch.zeros((2, 16), dtype=torch.int32)
+        bufs.output_topk_p = torch.zeros((2, 16), dtype=torch.float32)
+        bufs.output_topk_index = torch.zeros((2, 16), dtype=torch.int64)
+        bufs.output_hidden_states = torch.zeros((2, HIDDEN), dtype=torch.float16)
+        bufs.output_dsa_topk_indices = torch.full((2, 4), -1, dtype=torch.int32)
+        bufs.bootstrap_room = torch.zeros((2, 8), dtype=torch.int64)
+
+        def _req(topk_p, topk_idx, hidden_states, dsa_idx):
+            return SimpleNamespace(
+                customized_info=None,
+                metadata_buffer_index=0,
+                output_ids=[11],
+                cached_tokens=0,
+                cached_tokens_device=0,
+                cached_tokens_host=0,
+                cached_tokens_storage=0,
+                get_mm_token_counts=lambda: (0, 0, 0),
+                return_logprob=False,
+                return_sampling_mask=False,
+                output_topk_p=topk_p,
+                output_topk_index=topk_idx,
+                hidden_states_tensor=hidden_states,
+                output_dsa_topk_indices=dsa_idx,
+                bootstrap_room=123,
+            )
+
+        req_a = _req(
+            torch.tensor([0.9], device=DEVICE),
+            torch.tensor([7], dtype=torch.int64, device=DEVICE),
+            torch.ones((HIDDEN,), dtype=torch.float16),
+            torch.tensor([1, 2, 3, 4], dtype=torch.int32),
+        )
+        bufs.set_buf(req_a)
+
+        topk_p_b = torch.tensor([0.4, 0.3, 0.2], device=DEVICE)
+        topk_idx_b = torch.tensor([10, 20, 30], dtype=torch.int64, device=DEVICE)
+        dsa_b = torch.tensor([5, 6, -1, -1], dtype=torch.int32)
+        req_b = _req(topk_p_b, topk_idx_b, None, dsa_b)
+        bufs.set_buf(req_b)
+
+        self.assertTrue(torch.allclose(bufs.output_topk_p[0, :3], topk_p_b.cpu()))
+        self.assertTrue(torch.equal(bufs.output_topk_index[0, :3], topk_idx_b.cpu()))
+        self.assertTrue(torch.all(bufs.output_hidden_states[0] == 0))
+        self.assertTrue(torch.equal(bufs.output_dsa_topk_indices[0], dsa_b))
+
+        req_c = _req(
+            torch.tensor([0.5], device=DEVICE),
+            torch.tensor([9], dtype=torch.int64, device=DEVICE),
+            None,
+            None,
+        )
+        bufs.set_buf(req_c)
+        self.assertTrue(torch.all(bufs.output_dsa_topk_indices[0] == -1))
 
 
 if __name__ == "__main__":

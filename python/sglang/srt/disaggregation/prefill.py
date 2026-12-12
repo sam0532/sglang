@@ -1516,6 +1516,8 @@ class SchedulerDisaggregationPrefillMixin:
                     else:
                         req.output_dsa_topk_indices = None
                 else:
+                    req.output_topk_p = None
+                    req.output_topk_index = None
                     req.hidden_states_tensor = None
                     req.output_dsa_topk_indices = None
                 if req.return_logprob:
@@ -2581,6 +2583,8 @@ class SchedulerDisaggregationPrefillMixin:
         req.end_send_idx = -1
         req.disagg_decode_prefix_len = 0
         req.early_send_prefix_end = None
+        req.output_topk_p = None
+        req.output_topk_index = None
         req.hidden_states_tensor = None
         req.output_dsa_topk_indices = None
         req.pending_bootstrap = True
