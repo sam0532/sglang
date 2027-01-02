@@ -69,8 +69,11 @@ impl EngineGroup {
     }
 
     fn members(&self, workers: &WorkerRegistry, model: &ModelId, stage: Stage) -> Vec<Arc<Worker>> {
+        self.filter_members(workers.healthy_workers_for(model), stage)
+    }
+
+    fn filter_members(&self, workers: Vec<Arc<Worker>>, stage: Stage) -> Vec<Arc<Worker>> {
         workers
-            .healthy_workers_for(model)
             .into_iter()
             .filter(|engine| engine.mode() == stage)
             .filter(|engine| {
@@ -226,23 +229,29 @@ impl Bucket {
 
     /// Readiness uses this bucket's actual membership and pairing constraints.
     pub fn has_ready_workers(&self, workers: &WorkerRegistry, model: &ModelId) -> bool {
-        !self.ready_pools(workers, model).firsts.is_empty()
+        !self
+            .pools_from(|group, stage| {
+                group.filter_members(workers.eligible_workers_for(model), stage)
+            })
+            .firsts
+            .is_empty()
     }
 
     /// This bucket's live engines that can serve a request.
     pub fn ready_pools(&self, workers: &WorkerRegistry, model: &ModelId) -> ReadyPools {
+        self.pools_from(|group, stage| group.members(workers, model, stage))
+    }
+
+    fn pools_from(&self, members: impl Fn(&EngineGroup, Stage) -> Vec<Arc<Worker>>) -> ReadyPools {
         match &self.groups {
             BucketGroups::Plain(group) => ReadyPools {
-                firsts: group.members(workers, model, Stage::Plain),
+                firsts: members(group, Stage::Plain),
                 decoders: Vec::new(),
             },
             BucketGroups::Pd { prefill, decode } => {
-                let decoders = decode.members(workers, model, Stage::Decode);
+                let decoders = members(decode, Stage::Decode);
                 ReadyPools {
-                    firsts: paired_prefills(
-                        prefill.members(workers, model, Stage::Prefill),
-                        &decoders,
-                    ),
+                    firsts: paired_prefills(members(prefill, Stage::Prefill), &decoders),
                     decoders,
                 }
             }

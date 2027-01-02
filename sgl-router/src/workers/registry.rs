@@ -174,6 +174,14 @@ impl WorkerRegistry {
             .unwrap_or_default()
     }
 
+    /// Registered candidates independent of circuit breaker state.
+    pub(crate) fn eligible_workers_for(&self, model: &ModelId) -> Vec<Arc<Worker>> {
+        self.workers_for(model)
+            .into_iter()
+            .filter(|w| !w.awaiting_bootstrap_port())
+            .collect()
+    }
+
     /// Workers eligible for selection; excludes prefills still awaiting a bootstrap port.
     ///
     /// Fails open: when EVERY eligible worker's breaker is shut, it closes them
@@ -188,11 +196,7 @@ impl WorkerRegistry {
         // starving the worker that the policy actually picks. The probe
         // is claimed at dispatch time by `forward_*_to` in
         // [`crate::proxy`].
-        let eligible: Vec<Arc<Worker>> = self
-            .workers_for(model)
-            .into_iter()
-            .filter(|w| !w.awaiting_bootstrap_port())
-            .collect();
+        let eligible = self.eligible_workers_for(model);
         let healthy: Vec<Arc<Worker>> = eligible
             .iter()
             .filter(|w| w.breaker.would_allow())

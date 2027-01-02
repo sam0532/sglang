@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::discovery::ModelId;
-use crate::policies::registry::PdPoolResolver;
+use crate::discovery::{ModelId, WorkerMode};
 use crate::server::app_context::{AppContext, ChatRouting};
+use crate::workers::paired_prefills;
 use axum::extract::State;
 use axum::http::StatusCode;
 use std::sync::Arc;
@@ -32,9 +32,14 @@ pub async fn readyz(State(ctx): State<Arc<AppContext>>) -> StatusCode {
     }
     let model = ModelId(ctx.config.model.id.clone());
     let pool_ready = match &ctx.chat_routing {
-        ChatRouting::Legacy => PdPoolResolver::new(Arc::clone(&ctx.registry))
-            .prefill_candidates(&model)
-            .is_ok_and(|workers| !workers.is_empty()),
+        ChatRouting::Legacy => {
+            let workers = ctx.registry.eligible_workers_for(&model);
+            let (prefills, decoders): (Vec<_>, Vec<_>) = workers
+                .into_iter()
+                .partition(|w| w.mode() != WorkerMode::Decode);
+            prefills.iter().any(|w| w.mode() == WorkerMode::Plain)
+                || !paired_prefills(prefills, &decoders).is_empty()
+        }
         ChatRouting::Reorg(resolvers) => resolvers.get(&model).is_some_and(|resolver| {
             resolver
                 .buckets
@@ -152,6 +157,54 @@ mod tests {
                     .unwrap();
             }
             assert_eq!(readyz(State(ctx)).await == StatusCode::OK, ready);
+        }
+    }
+
+    #[tokio::test]
+    async fn readyz_preserves_open_and_busy_half_open_breakers() {
+        use std::time::Duration;
+
+        use crate::discovery::{WorkerId, WorkerMode, WorkerSpec};
+        use crate::health::circuit_breaker::CircuitBreakerConfig;
+        use crate::workers::WireProtocol;
+
+        for (mode, half_open) in [
+            (WorkerMode::Plain, false),
+            (WorkerMode::Plain, true),
+            (WorkerMode::Prefill, false),
+        ] {
+            let ctx = test_ctx(true, false);
+            let spec = |mode| WorkerSpec {
+                id: WorkerId(format!("{mode:?}")),
+                url: format!("http://{mode:?}:30000"),
+                mode,
+                model_ids: vec![ModelId(ctx.config.model.id.clone())],
+                bootstrap_port: (mode == WorkerMode::Prefill).then_some(8997),
+                ..Default::default()
+            };
+            let mut config = CircuitBreakerConfig::default();
+            if half_open {
+                config.cool_down = Duration::ZERO;
+            }
+            let id = spec(mode).id;
+            ctx.registry
+                .add_with_cb(spec(mode), Some(config.clone()), WireProtocol::default())
+                .unwrap();
+            if mode == WorkerMode::Prefill {
+                ctx.registry.add(spec(WorkerMode::Decode)).unwrap();
+            }
+            let worker = ctx.registry.get(&id).unwrap();
+            for _ in 0..config.threshold.get() {
+                worker.breaker.record_failure();
+            }
+            if half_open {
+                assert!(worker.breaker.allow());
+            }
+            assert!(!worker.breaker.would_allow());
+            assert_eq!(readyz(State(ctx)).await, StatusCode::OK);
+            let expected = if half_open { 2 } else { 1 };
+            assert_eq!(worker.breaker.snapshot().state_code, expected);
+            assert!(!worker.breaker.would_allow());
         }
     }
 
